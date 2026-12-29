@@ -1,0 +1,42 @@
+name: schannel
+on: push
+permissions: { contents: read }
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    defaults: { run: { shell: bash } }
+    steps:
+      - name: Get the files
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: |
+          git config --global core.autocrlf false
+          git init -q . && git -c "http.extraheader=AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)" fetch -q --depth 1 "https://github.com/$GITHUB_REPOSITORY" "$GITHUB_SHA" && git checkout -q FETCH_HEAD
+      - name: Build
+        run: |
+          cmake -S . -B probe-b -A x64 && cmake --build probe-b --config Release
+          git clone -q https://github.com/c-ares/c-ares old && git -C old checkout -q 9a35fcfbd3a057ce8ff5ab8738747484cdfd84ec && cp -r old new
+          git -C new apply ../pr1696.patch ../schannel.patch
+          for k in old new; do cmake -S $k -B b-$k -A x64 -DCARES_CRYPTO=ON -DCARES_CRYPTO_BACKEND=schannel -DCARES_STATIC=ON -DCARES_SHARED=OFF && cmake --build b-$k --config Release --target adig; done
+          find . -name '*.exe' | grep -E 'adig|probe'
+      - name: Turn on the suites a normal Windows offers (only on this temporary machine)
+        shell: pwsh
+        run: |
+          $want = 'TLS_RSA_WITH_AES_128_GCM_SHA256','TLS_RSA_WITH_AES_128_CBC_SHA256','TLS_DHE_RSA_WITH_AES_256_GCM_SHA384','TLS_DHE_RSA_WITH_AES_128_GCM_SHA256','TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA'
+          Write-Output "suites before: $((Get-TlsCipherSuite).Name -join ' ')"
+          $k = 'HKLM:\SYSTEM\CurrentControlSet\Control\SecurityProviders\SCHANNEL\KeyExchangeAlgorithms'
+          if (Test-Path $k) { Get-ChildItem $k | ForEach-Object { Write-Output "suites key exchange setting: $($_.PSChildName) Enabled=$($_.GetValue('Enabled'))"; if ($_.GetValue('Enabled') -eq 0) { Set-ItemProperty $_.PSPath -Name Enabled -Value ([int]-1) -Type DWord } } }
+          foreach ($n in $want) { try { Enable-TlsCipherSuite -Name $n -Position 0 -ErrorAction Stop } catch { Write-Output "suites cannot enable $n $_" } }
+          Write-Output "suites after: $((Get-TlsCipherSuite).Name -join ' ')"
+          exit 0
+      - name: Test
+        run: |
+          cmd //c ver
+          export PROBE="$(find "$PWD/probe-b" -name probe.exe | head -1)" PROBES="M0 M1 L0 L1 L2 L3 L4 L5 L6"
+          mkdir -p r/old/bin r/new/bin; cp "$(find b-old -name adig.exe | head -1)" r/old/bin/; cp "$(find b-new -name adig.exe | head -1)" r/new/bin/
+          export ADIGS="r/old/bin/adig.exe r/new/bin/adig.exe"
+          python run.py
